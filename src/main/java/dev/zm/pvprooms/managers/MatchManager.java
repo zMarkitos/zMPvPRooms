@@ -25,6 +25,7 @@ import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.entity.Firework;
 import org.bukkit.entity.Player;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.inventory.meta.FireworkMeta;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.scheduler.BukkitRunnable;
@@ -304,22 +305,26 @@ public class MatchManager {
             return;
         }
 
-        // Remove room effects BEFORE removing from room, so we still have context for snapshot restoration.
+        // Remove room effects BEFORE removing from room, so we still have context for
+        // snapshot restoration.
         plugin.getRoomEffectManager().removeEffects(victim, room);
         room.removePlayer(victim.getUniqueId());
 
-        // Write kill/death stats asynchronously — never block the main thread with JDBC.
+        // Write kill/death stats asynchronously — never block the main thread with
+        // JDBC.
         final UUID victimId = victim.getUniqueId();
         final String victimName = victim.getName();
         final UUID killerId = killer != null ? killer.getUniqueId() : null;
         final String killerName = killer != null ? killer.getName() : null;
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
             updateKillDeathStats(victimId, victimName, killerId, killerName, room.getType(), room);
-            // Invalidate personal stat cache so placeholders reflect the new values immediately.
+            // Invalidate personal stat cache so placeholders reflect the new values
+            // immediately.
             RoomsPlaceholderExpansion exp = plugin.getPlaceholderExpansion();
             if (exp != null) {
                 exp.invalidatePlayerCache(victimId);
-                if (killerId != null) exp.invalidatePlayerCache(killerId);
+                if (killerId != null)
+                    exp.invalidatePlayerCache(killerId);
             }
         });
 
@@ -338,47 +343,11 @@ public class MatchManager {
         evaluateMatchEnd(room);
     }
 
-    public void handleDeathAsSpectator(Player victim, Player killer, Room room) {
-        if (room.getState() != RoomState.PLAYING) {
-            return;
-        }
-
-        plugin.getRoomEffectManager().removeEffects(victim, room);
-        room.removePlayer(victim.getUniqueId());
-
-        // Write kill/death stats asynchronously — never block the main thread with JDBC.
-        final UUID victimId = victim.getUniqueId();
-        final String victimName = victim.getName();
-        final UUID killerId = killer != null ? killer.getUniqueId() : null;
-        final String killerName = killer != null ? killer.getName() : null;
-        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
-            updateKillDeathStats(victimId, victimName, killerId, killerName, room.getType(), room);
-            // Invalidate personal stat cache so placeholders reflect the new values immediately.
-            RoomsPlaceholderExpansion exp = plugin.getPlaceholderExpansion();
-            if (exp != null) {
-                exp.invalidatePlayerCache(victimId);
-                if (killerId != null) exp.invalidatePlayerCache(killerId);
-            }
-        });
-
-        if (room.isChatEnabled()) {
-            room.broadcast(plugin.getConfigManager().getMessage("match_player_eliminated")
-                    .replace("%player%", victim.getName()));
-        }
-
-        // Add as spectator after respawn (keepInventory mode)
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (victim.isOnline()) {
-                addSpectator(victim, room);
-            }
-        });
-
-        evaluateMatchEnd(room);
-    }
-
     public void handleQuit(Player player, Room room) {
-        // Remove room effects BEFORE removing from room, so the snapshot can be restored.
-        // Only needed when the match is PLAYING (effects are only applied during PLAYING).
+        // Remove room effects BEFORE removing from room, so the snapshot can be
+        // restored.
+        // Only needed when the match is PLAYING (effects are only applied during
+        // PLAYING).
         if (room.getState() == RoomState.PLAYING) {
             plugin.getRoomEffectManager().removeEffects(player, room);
         }
@@ -442,15 +411,18 @@ public class MatchManager {
         return true;
     }
 
-    public void handleRespawnTeleport(Player player) {
-        if (player == null) {
+    public void handleRespawnTeleport(PlayerRespawnEvent event) {
+        if (event == null) {
             return;
         }
-        UUID playerId = player.getUniqueId();
-        if (!pendingRespawnTeleport.remove(playerId)) {
+        Player player = event.getPlayer();
+        if (!pendingRespawnTeleport.remove(player.getUniqueId())) {
             return;
         }
-        Bukkit.getScheduler().runTask(plugin, () -> player.teleport(plugin.getReturnSpawn()));
+        Location returnSpawn = plugin.getReturnSpawn();
+        if (returnSpawn != null && returnSpawn.getWorld() != null) {
+            event.setRespawnLocation(returnSpawn);
+        }
     }
 
     public boolean areSameTeam(Room room, UUID first, UUID second) {
@@ -577,7 +549,8 @@ public class MatchManager {
         if (room.isTitlesEnabled()) {
             player.sendTitle(
                     plugin.getConfigManager().getRawMessage("match_join_welcome_title"),
-                    plugin.getConfigManager().getRawMessage("match_join_welcome_subtitle").replace("%room%", room.getName()),
+                    plugin.getConfigManager().getRawMessage("match_join_welcome_subtitle").replace("%room%",
+                            room.getName()),
                     10,
                     40,
                     10);
@@ -589,7 +562,8 @@ public class MatchManager {
         }
 
         if (room.isChatEnabled()) {
-            player.sendMessage(plugin.getConfigManager().getMessage("match_join_chat").replace("%room%", room.getName()));
+            player.sendMessage(
+                    plugin.getConfigManager().getMessage("match_join_chat").replace("%room%", room.getName()));
         }
 
         if (room.getType() == RoomType.CLAN) {
@@ -952,7 +926,8 @@ public class MatchManager {
         roomTimeRemaining.remove(room.getName().toLowerCase());
         stopDuelBossBar(room.getName());
 
-        // Remove room effects from all remaining players (winners are still in room at this point).
+        // Remove room effects from all remaining players (winners are still in room at
+        // this point).
         plugin.getRoomEffectManager().removeAllEffectsForRoom(room);
 
         if (room.isChatEnabled()) {
@@ -979,11 +954,13 @@ public class MatchManager {
             // Streak updates first so they are written before wins/losses.
             for (UUID uuid : winners) {
                 Player p = Bukkit.getPlayer(uuid);
-                if (p != null) increaseStreak(p, room);
+                if (p != null)
+                    increaseStreak(p, room);
             }
             for (UUID uuid : losers) {
                 Player p = Bukkit.getPlayer(uuid);
-                if (p != null) resetStreak(p, room);
+                if (p != null)
+                    resetStreak(p, room);
             }
             for (UUID uuid : winners) {
                 Player player = Bukkit.getPlayer(uuid);
@@ -1001,9 +978,12 @@ public class MatchManager {
             // on the very next request without waiting for the TTL to expire.
             RoomsPlaceholderExpansion exp = plugin.getPlaceholderExpansion();
             if (exp != null) {
-                for (UUID uuid : winners) exp.invalidatePlayerCache(uuid);
-                for (UUID uuid : losers)  exp.invalidatePlayerCache(uuid);
-                // Also force a refresh of the top leaderboards immediately so they don't stay stale for 30 seconds
+                for (UUID uuid : winners)
+                    exp.invalidatePlayerCache(uuid);
+                for (UUID uuid : losers)
+                    exp.invalidatePlayerCache(uuid);
+                // Also force a refresh of the top leaderboards immediately so they don't stay
+                // stale for 30 seconds
                 exp.forceTopRefresh();
             }
         });
@@ -1079,7 +1059,8 @@ public class MatchManager {
             if (bounds.isPresent()) {
                 World world = Bukkit.getWorld(bounds.get().getWorldName());
                 if (world != null) {
-                    List<ArenaBoundaryScanner.BlockPoint> entries = ArenaBoundaryScanner.detectEntranceGaps(world, bounds.get());
+                    List<ArenaBoundaryScanner.BlockPoint> entries = ArenaBoundaryScanner.detectEntranceGaps(world,
+                            bounds.get());
                     room.setDetectedEntranceBlocks(entries.size());
                     for (ArenaBoundaryScanner.BlockPoint point : entries) {
                         Block block = world.getBlockAt(point.getX(), point.getY(), point.getZ());
@@ -1149,7 +1130,8 @@ public class MatchManager {
         }
     }
 
-    private void closeDoorRegion(Room.DoorRegion region, Material material, List<PlacedDoorBlock> snapshot, Set<String> touched) {
+    private void closeDoorRegion(Room.DoorRegion region, Material material, List<PlacedDoorBlock> snapshot,
+            Set<String> touched) {
         Location pos1 = region.getPos1();
         Location pos2 = region.getPos2();
         if (pos1.getWorld() == null || pos2.getWorld() == null || !pos1.getWorld().equals(pos2.getWorld())) {
@@ -1168,8 +1150,10 @@ public class MatchManager {
         closeLegacyDoorRegion(pos1, pos2, material, snapshot, touched);
     }
 
-    private void closeLegacyDoorRegion(Location pos1, Location pos2, Material material, List<PlacedDoorBlock> snapshot, Set<String> touched) {
-        if (pos1 == null || pos2 == null || pos1.getWorld() == null || pos2.getWorld() == null || !pos1.getWorld().equals(pos2.getWorld())) {
+    private void closeLegacyDoorRegion(Location pos1, Location pos2, Material material, List<PlacedDoorBlock> snapshot,
+            Set<String> touched) {
+        if (pos1 == null || pos2 == null || pos1.getWorld() == null || pos2.getWorld() == null
+                || !pos1.getWorld().equals(pos2.getWorld())) {
             return;
         }
 
@@ -1206,7 +1190,8 @@ public class MatchManager {
             return;
         }
 
-        snapshot.add(new PlacedDoorBlock(block.getWorld().getName(), block.getX(), block.getY(), block.getZ(), previousType));
+        snapshot.add(new PlacedDoorBlock(block.getWorld().getName(), block.getX(), block.getY(), block.getZ(),
+                previousType));
         block.setType(material, false);
     }
 
@@ -1301,7 +1286,8 @@ public class MatchManager {
                 : (withLimit ? "duel-bossbar.normal.with-limit" : "duel-bossbar.normal.no-limit");
         String fallback = withLimit ? "&cTiempo restante: &f%time%s" : "&eSin limite: hasta que uno muera";
         return plugin.getConfig().getString(keyByType,
-                plugin.getConfig().getString(withLimit ? "duel-bossbar.with-limit" : "duel-bossbar.no-limit", fallback));
+                plugin.getConfig().getString(withLimit ? "duel-bossbar.with-limit" : "duel-bossbar.no-limit",
+                        fallback));
     }
 
     private int getAliveByTeam(Room room, int team) {
@@ -1370,14 +1356,16 @@ public class MatchManager {
      *
      * @param victimId   UUID of the player who died
      * @param victimName display name of the victim
-     * @param killerId   UUID of the killer, or {@code null} for environmental deaths
+     * @param killerId   UUID of the killer, or {@code null} for environmental
+     *                   deaths
      * @param killerName display name of the killer, or {@code null}
      * @param type       room type, determines which stat columns to increment
      */
     private void updateKillDeathStats(UUID victimId, String victimName,
-                                      UUID killerId, String killerName,
-                                      RoomType type, Room room) {
-        if (plugin.getDatabase() == null || victimId == null) return;
+            UUID killerId, String killerName,
+            RoomType type, Room room) {
+        if (plugin.getDatabase() == null || victimId == null)
+            return;
 
         String deathCol = type == RoomType.CLAN ? "clan_deaths" : "normal_deaths";
         plugin.getDatabase().incrementStat(
@@ -1400,7 +1388,8 @@ public class MatchManager {
 
     /** Resets the win streak to 0. Must be called from an async thread. */
     private void resetStreak(Player player, Room room) {
-        if (player == null || plugin.getDatabase() == null) return;
+        if (player == null || plugin.getDatabase() == null)
+            return;
         plugin.getDatabase().resetStreak(player.getUniqueId().toString(), player.getName());
         if (room != null) {
             plugin.getDatabase().resetStreak(player.getUniqueId().toString(), player.getName(), room.getName());
@@ -1409,7 +1398,8 @@ public class MatchManager {
 
     /** Increments the win streak by 1. Must be called from an async thread. */
     private void increaseStreak(Player player, Room room) {
-        if (player == null || plugin.getDatabase() == null) return;
+        if (player == null || plugin.getDatabase() == null)
+            return;
         plugin.getDatabase().incrementStreak(player.getUniqueId().toString(), player.getName());
         if (room != null) {
             plugin.getDatabase().incrementStreak(player.getUniqueId().toString(), player.getName(), room.getName());
@@ -1421,10 +1411,11 @@ public class MatchManager {
      * Must be called from an async thread.
      */
     private void updateStats(Player player, RoomType type, boolean isWin, Room room) {
-        if (player == null || plugin.getDatabase() == null) return;
+        if (player == null || plugin.getDatabase() == null)
+            return;
 
         String col = isWin
-                ? (type == RoomType.CLAN ? "clan_wins"   : "normal_wins")
+                ? (type == RoomType.CLAN ? "clan_wins" : "normal_wins")
                 : (type == RoomType.CLAN ? "clan_losses" : "normal_losses");
 
         plugin.getDatabase().incrementStat(player.getUniqueId().toString(), player.getName(), col);
@@ -1447,7 +1438,8 @@ public class MatchManager {
         }
     }
 
-    private void broadcastDetailedWinnerMessage(Room room, Player winner, List<UUID> winners, List<UUID> losers, int winnerTeam) {
+    private void broadcastDetailedWinnerMessage(Room room, Player winner, List<UUID> winners, List<UUID> losers,
+            int winnerTeam) {
         if (winner == null || winners.isEmpty()) {
             return;
         }
@@ -1525,7 +1517,8 @@ public class MatchManager {
         return clanName;
     }
 
-    private void playWinnerCelebration(Room room, Player winner, List<UUID> winners, List<UUID> losers, int winnerTeam) {
+    private void playWinnerCelebration(Room room, Player winner, List<UUID> winners, List<UUID> losers,
+            int winnerTeam) {
         if (winner == null) {
             return;
         }
@@ -1568,7 +1561,8 @@ public class MatchManager {
             }
         }
 
-        if (room.getType() == RoomType.CLAN && plugin.getConfig().getBoolean("celebration.firework.clan-enabled", true)) {
+        if (room.getType() == RoomType.CLAN
+                && plugin.getConfig().getBoolean("celebration.firework.clan-enabled", true)) {
             for (UUID winnerId : winners) {
                 Player winnerPlayer = Bukkit.getPlayer(winnerId);
                 if (winnerPlayer != null && winnerPlayer.isOnline()) {
@@ -1617,7 +1611,8 @@ public class MatchManager {
         }
 
         for (int i = 0; i < count; i++) {
-            Location spawn = winner.getLocation().clone().add((Math.random() - 0.5D) * 2.0D, 0.2D, (Math.random() - 0.5D) * 2.0D);
+            Location spawn = winner.getLocation().clone().add((Math.random() - 0.5D) * 2.0D, 0.2D,
+                    (Math.random() - 0.5D) * 2.0D);
             Firework firework = winner.getWorld().spawn(spawn, Firework.class);
             FireworkMeta meta = firework.getFireworkMeta();
             meta.clearEffects();
@@ -1645,7 +1640,8 @@ public class MatchManager {
         int stay = plugin.getConfig().getInt("celebration.nearby-title.stay", 40);
         int fadeOut = plugin.getConfig().getInt("celebration.nearby-title.fade-out", 10);
         String title = CC.translate(plugin.getConfig().getString("celebration.nearby-title.title", "&6%winner% gano!"));
-        String subtitle = CC.translate(plugin.getConfig().getString("celebration.nearby-title.subtitle", "&eEn %room%"));
+        String subtitle = CC
+                .translate(plugin.getConfig().getString("celebration.nearby-title.subtitle", "&eEn %room%"));
 
         for (Player nearby : center.getWorld().getPlayers()) {
             if (nearby.getLocation().distanceSquared(center) > radius * radius) {
@@ -1742,7 +1738,8 @@ public class MatchManager {
             lobby.timeoutTask.cancel();
         }
 
-        room.broadcast(plugin.getConfigManager().getMessage(byOwner ? "clan_lobby_cancelled_owner" : "clan_lobby_cancelled_timeout")
+        room.broadcast(plugin.getConfigManager()
+                .getMessage(byOwner ? "clan_lobby_cancelled_owner" : "clan_lobby_cancelled_timeout")
                 .replace("%room%", room.getName()));
 
         teleportToSpawn(new java.util.ArrayList<>(room.getPlayers()));
@@ -1819,7 +1816,8 @@ public class MatchManager {
 
         if (plugin.getConfig().getBoolean("clan-join-effects.title.enabled", true)) {
             String title = CC.translate(plugin.getConfig().getString("clan-join-effects.title.text", "&6&lCLAN ROOM"));
-            String subtitle = CC.translate(plugin.getConfig().getString("clan-join-effects.title.subtitle", "&f%room% &7- &6%clan%"));
+            String subtitle = CC.translate(
+                    plugin.getConfig().getString("clan-join-effects.title.subtitle", "&f%room% &7- &6%clan%"));
             int fadeIn = Math.max(0, plugin.getConfig().getInt("clan-join-effects.title.fade-in", 10));
             int stay = Math.max(1, plugin.getConfig().getInt("clan-join-effects.title.stay", 40));
             int fadeOut = Math.max(0, plugin.getConfig().getInt("clan-join-effects.title.fade-out", 10));
@@ -1829,7 +1827,8 @@ public class MatchManager {
         }
 
         if (plugin.getConfig().getBoolean("clan-join-effects.actionbar.enabled", true)) {
-            String actionbar = CC.translate(plugin.getConfig().getString("clan-join-effects.actionbar.text", "&6Clan: &f%clan% &8| &eRoom: &f%room%"));
+            String actionbar = CC.translate(plugin.getConfig().getString("clan-join-effects.actionbar.text",
+                    "&6Clan: &f%clan% &8| &eRoom: &f%room%"));
             sendActionBar(player, actionbar.replace("%room%", room.getName()).replace("%clan%", safeClan));
         }
 
@@ -1872,6 +1871,7 @@ public class MatchManager {
             }
         }
     }
+
     public void forceEndMatchOnShutdown(Room room) {
         cancelCountdown(room.getName());
         cancelTimeLimit(room.getName());

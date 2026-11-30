@@ -10,6 +10,7 @@ import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
@@ -57,11 +58,7 @@ public class RoomListener implements Listener {
             event.getDrops().clear();
             event.setKeepLevel(true);
             event.setDroppedExp(0);
-            plugin.getMatchManager().handleDeathAsSpectator(player, player.getKiller(), room);
-            return;
-        }
-
-        if (room.isKeepExp()) {
+        } else if (room.isKeepExp()) {
             event.setKeepLevel(true);
             event.setDroppedExp(0);
         }
@@ -130,9 +127,9 @@ public class RoomListener implements Listener {
         plugin.getMatchManager().handleJoinReturnSpawn(event.getPlayer());
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerRespawn(PlayerRespawnEvent event) {
-        plugin.getMatchManager().handleRespawnTeleport(event.getPlayer());
+        plugin.getMatchManager().handleRespawnTeleport(event);
     }
 
     @EventHandler
