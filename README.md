@@ -23,8 +23,8 @@ A premium PvP arena system for Minecraft servers. Create classic duel rooms and 
 
 ## Requirements
 
-* Java 17+
-* Minecraft 1.19+ compatible up to 1.21
+* Java 17+ for the plugin (compiled for Java 17); Minecraft 26.4 servers require Java 25.
+* Minecraft 1.19+ (including 26.4)
 
 ### Soft Dependencies
 
