@@ -30,6 +30,7 @@ import org.bukkit.inventory.meta.FireworkMeta;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.BoundingBox;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -104,7 +105,10 @@ public class MatchManager {
             }
         }
 
-        room.addPlayer(player);
+        if (!room.tryAddPlayer(player)) {
+            player.sendMessage(plugin.getConfigManager().getMessage("room_full"));
+            return false;
+        }
         notifySetupStatus(player, room);
         sendJoinFeedback(player, room);
 
@@ -630,7 +634,13 @@ public class MatchManager {
         }
 
         room.setState(RoomState.STARTING);
-        setDoors(room, true);
+        List<Location> doorwayLocations = getDoorwayLocations(room);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            // Remove anyone who managed to get inside without joining before the
+            // arena is sealed, then close the doors when the doorway is clear.
+            ejectUnregisteredPlayers(room);
+            closeDoorsWhenClear(room, doorwayLocations);
+        });
 
         int initialTime = Math.max(1, room.getDoorOpenDelay());
         if (room.isChatEnabled()) {
@@ -743,6 +753,18 @@ public class MatchManager {
             if (room.isChatEnabled()) {
                 room.broadcast(plugin.getConfigManager().getMessage("clan_invalid_composition"));
             }
+            return;
+        }
+
+        // Defensive guard: even if some external code added members directly,
+        // never start a duel with more players than the room capacity allows.
+        if (room.getPlayers().size() > room.getCapacity()) {
+            plugin.getLogger().warning("Room '" + room.getName() + "' tried to start with "
+                    + room.getPlayers().size() + " players but its capacity is " + room.getCapacity()
+                    + ". Resetting to WAITING.");
+            room.setState(RoomState.WAITING);
+            cancelCountdown(room.getName());
+            setDoors(room, false);
             return;
         }
 
@@ -1102,6 +1124,150 @@ public class MatchManager {
             }
         } else {
             setDoorRegion(room.getBarrierPos1(), room.getBarrierPos2(), Material.AIR);
+        }
+    }
+
+    /**
+     * Removes non-members that are physically inside the arena. Runs once when
+     * the countdown starts, so a player who slipped in (pearl, third-party
+     * teleport, etc.) can never interfere with the match.
+     */
+    private void ejectUnregisteredPlayers(Room room) {
+        Optional<WorldGuardHook.RegionBounds> bounds = plugin.getRoomManager().getArenaBounds(room);
+        if (!bounds.isPresent()) {
+            return;
+        }
+        World world = Bukkit.getWorld(bounds.get().getWorldName());
+        if (world == null) {
+            return;
+        }
+
+        Location returnSpawn = plugin.getReturnSpawn();
+        String message = CC.translate(plugin.getConfigManager().getRawMessage("prefix")
+                + plugin.getConfigManager().getRawMessage("arena_in_use"));
+
+        for (Player player : new ArrayList<>(world.getPlayers())) {
+            if (player.getGameMode() == GameMode.SPECTATOR) {
+                continue;
+            }
+            UUID playerId = player.getUniqueId();
+            if (room.getPlayers().contains(playerId) || room.getSpectators().contains(playerId)) {
+                continue;
+            }
+            if (!isInsideArena(room, player.getLocation())) {
+                continue;
+            }
+
+            Location destination = returnSpawn;
+            if (destination == null || destination.getWorld() == null || isInsideArena(room, destination)) {
+                destination = world.getSpawnLocation();
+            }
+            player.teleport(destination);
+            player.sendMessage(message);
+        }
+    }
+
+    private void closeDoorsWhenClear(Room room, List<Location> doorwayLocations) {
+        if (room.getState() != RoomState.STARTING && room.getState() != RoomState.PLAYING) {
+            return;
+        }
+        if (isDoorwayOccupied(doorwayLocations)) {
+            Bukkit.getScheduler().runTaskLater(plugin, () -> closeDoorsWhenClear(room, doorwayLocations), 1L);
+            return;
+        }
+        setDoors(room, true);
+    }
+
+    private boolean isDoorwayOccupied(List<Location> doorwayLocations) {
+        for (Location doorway : doorwayLocations) {
+            World world = doorway.getWorld();
+            if (world == null) {
+                continue;
+            }
+            BoundingBox doorwayBox = new BoundingBox(
+                    doorway.getBlockX(), doorway.getBlockY(), doorway.getBlockZ(),
+                    doorway.getBlockX() + 1, doorway.getBlockY() + 1, doorway.getBlockZ() + 1);
+            for (Player player : world.getPlayers()) {
+                if (player.getGameMode() != GameMode.SPECTATOR
+                        && player.getBoundingBox().overlaps(doorwayBox)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private List<Location> getDoorwayLocations(Room room) {
+        List<Location> locations = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        Optional<WorldGuardHook.RegionBounds> bounds = plugin.getRoomManager().getArenaBounds(room);
+
+        if (bounds.isPresent()) {
+            World world = Bukkit.getWorld(bounds.get().getWorldName());
+            if (world != null) {
+                for (ArenaBoundaryScanner.BlockPoint point : ArenaBoundaryScanner.detectEntranceGaps(world,
+                        bounds.get())) {
+                    addDoorwayLocation(locations, seen, world, point.getX(), point.getY(), point.getZ());
+                }
+            }
+            return locations;
+        }
+
+        List<Room.DoorRegion> regions = room.getDoorRegions();
+        if (regions.isEmpty()) {
+            addLegacyDoorwayLocations(locations, seen, room.getBarrierPos1(), room.getBarrierPos2());
+            return locations;
+        }
+
+        for (Room.DoorRegion region : regions) {
+            Location pos1 = region.getPos1();
+            Location pos2 = region.getPos2();
+            World world = pos1.getWorld();
+            if (world == null || pos2.getWorld() == null || !world.equals(pos2.getWorld())) {
+                continue;
+            }
+            if (region.hasBlockCoordinates()) {
+                for (Room.BlockCoordinate coordinate : region.getBlockCoordinates()) {
+                    addDoorwayLocation(locations, seen, world, coordinate.getX(), coordinate.getY(),
+                            coordinate.getZ());
+                }
+            } else {
+                addLegacyDoorwayLocations(locations, seen, pos1, pos2);
+            }
+        }
+        return locations;
+    }
+
+    private void addLegacyDoorwayLocations(List<Location> locations, Set<String> seen,
+            Location pos1, Location pos2) {
+        if (pos1 == null || pos2 == null || pos1.getWorld() == null || pos2.getWorld() == null
+                || !pos1.getWorld().equals(pos2.getWorld())) {
+            return;
+        }
+
+        World world = pos1.getWorld();
+        int minX = Math.min(pos1.getBlockX(), pos2.getBlockX());
+        int maxX = Math.max(pos1.getBlockX(), pos2.getBlockX());
+        int minY = Math.min(pos1.getBlockY(), pos2.getBlockY());
+        int maxY = Math.max(pos1.getBlockY(), pos2.getBlockY());
+        int minZ = Math.min(pos1.getBlockZ(), pos2.getBlockZ());
+        int maxZ = Math.max(pos1.getBlockZ(), pos2.getBlockZ());
+
+        for (int x = minX; x <= maxX; x++) {
+            for (int y = minY; y <= maxY; y++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    if (isDoorGapCandidate(world.getBlockAt(x, y, z))) {
+                        addDoorwayLocation(locations, seen, world, x, y, z);
+                    }
+                }
+            }
+        }
+    }
+
+    private void addDoorwayLocation(List<Location> locations, Set<String> seen, World world, int x, int y, int z) {
+        String key = world.getName() + ":" + x + ":" + y + ":" + z;
+        if (seen.add(key)) {
+            locations.add(new Location(world, x, y, z));
         }
     }
 

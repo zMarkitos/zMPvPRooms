@@ -372,17 +372,30 @@ public class Room {
         this.detectedEntranceBlocks = Math.max(0, detectedEntranceBlocks);
     }
 
-    public void addPlayer(Player player) {
-        if (!players.contains(player.getUniqueId())) {
-            players.add(player.getUniqueId());
-        }
+    public synchronized void addPlayer(Player player) {
+        tryAddPlayer(player);
     }
 
-    public void removePlayer(Player player) {
+    public synchronized boolean tryAddPlayer(Player player) {
+        if (player == null) {
+            return false;
+        }
+        UUID playerId = player.getUniqueId();
+        if (players.contains(playerId)) {
+            return true;
+        }
+        if (players.size() >= getCapacity()) {
+            return false;
+        }
+        players.add(playerId);
+        return true;
+    }
+
+    public synchronized void removePlayer(Player player) {
         players.remove(player.getUniqueId());
     }
 
-    public boolean isFull() {
+    public synchronized boolean isFull() {
         return players.size() >= (playersPerTeam * 2);
     }
 
@@ -394,28 +407,30 @@ public class Room {
         return players.size() >= Math.min(minPlayersToStart, getCapacity());
     }
 
-    public void removePlayer(UUID playerId) {
+    public synchronized void removePlayer(UUID playerId) {
         players.remove(playerId);
     }
 
     public void broadcast(String message) {
         String translated = CC.translate(message);
-        for (UUID uuid : players) {
+        // Iterate over a snapshot: room membership can change while a broadcast
+        // is being delivered (quits, kicks, match end), which would otherwise
+        // throw ConcurrentModificationException.
+        List<UUID> recipients = new ArrayList<>(players.size() + spectators.size());
+        recipients.addAll(players);
+        recipients.addAll(spectators);
+        for (UUID uuid : recipients) {
             Player player = Bukkit.getPlayer(uuid);
             if (player != null && player.isOnline()) {
                 player.sendMessage(translated);
             }
         }
-        for (UUID uuid : spectators) {
-            Player spectator = Bukkit.getPlayer(uuid);
-            if (spectator != null && spectator.isOnline()) {
-                spectator.sendMessage(translated);
-            }
-        }
     }
 
     public boolean isInArena(Location loc) {
-        if (arenaPos1 == null || arenaPos2 == null)
+        if (loc == null || loc.getWorld() == null || arenaPos1 == null || arenaPos2 == null)
+            return false;
+        if (arenaPos1.getWorld() == null || arenaPos2.getWorld() == null)
             return false;
         if (!loc.getWorld().getName().equals(arenaPos1.getWorld().getName()))
             return false;

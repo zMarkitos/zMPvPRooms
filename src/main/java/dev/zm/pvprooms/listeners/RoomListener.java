@@ -5,6 +5,7 @@ import dev.zm.pvprooms.models.Room;
 import dev.zm.pvprooms.models.enums.RoomState;
 import dev.zm.pvprooms.models.enums.RoomType;
 import dev.zm.pvprooms.utils.CC;
+import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
@@ -27,13 +28,21 @@ import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
 
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 
 public class RoomListener implements Listener {
 
     private final ZMPvPRooms plugin;
+    /**
+     * Players that are being teleported by this plugin. Their teleport must not
+     * be treated as a new arena entry (avoids recursion / false positives).
+     */
+    private final Set<UUID> internalTeleports = new HashSet<>();
 
     public RoomListener(ZMPvPRooms plugin) {
         this.plugin = plugin;
@@ -124,7 +133,12 @@ public class RoomListener implements Listener {
 
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
-        plugin.getMatchManager().handleJoinReturnSpawn(event.getPlayer());
+        Player player = event.getPlayer();
+        plugin.getMatchManager().handleJoinReturnSpawn(player);
+        // A player who logs in already standing inside an arena (crash, relog,
+        // region change...) is not a room member. Eject them on the next tick so
+        // they can never occupy the arena without going through the join flow.
+        Bukkit.getScheduler().runTask(plugin, () -> ejectUnregisteredOccupant(player));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -167,116 +181,170 @@ public class RoomListener implements Listener {
 
     @EventHandler
     public void onPlayerMove(PlayerMoveEvent event) {
-        if (event.getTo() == null) {
+        Location to = event.getTo();
+        if (to == null) {
             return;
         }
-        if (event.getFrom().getBlockX() == event.getTo().getBlockX()
-                && event.getFrom().getBlockY() == event.getTo().getBlockY()
-                && event.getFrom().getBlockZ() == event.getTo().getBlockZ()) {
-            return;
-        }
-
-        Player player = event.getPlayer();
-        Optional<Room> playerRoom = plugin.getRoomManager().getRoomByPlayer(player);
-
-        if (playerRoom.isPresent()) {
-            Room room = playerRoom.get();
-            if (room.getSpectators().contains(player.getUniqueId())) {
-                if (!isInsideArena(room, event.getTo())) {
-                    event.setCancelled(true);
-                    player.sendMessage(plugin.getConfigManager().getMessage("spectate_cannot_leave"));
-                }
-                return;
-            }
-
-            if (room.getType() == RoomType.NORMAL
-                    && (room.getState() == RoomState.WAITING || room.getState() == RoomState.STARTING)
-                    && !isInsideArena(room, event.getTo())) {
-                plugin.getMatchManager().handleQuit(player, room);
-                return;
-            }
-
-            if (room.getState() == RoomState.PLAYING && !isInsideArena(room, event.getTo())) {
-                event.setCancelled(true);
-                player.teleport(event.getFrom());
-                player.sendMessage(plugin.getConfigManager().getMessage("cannot_leave_arena"));
-            }
+        Location from = event.getFrom();
+        if (from.getBlockX() == to.getBlockX()
+                && from.getBlockY() == to.getBlockY()
+                && from.getBlockZ() == to.getBlockZ()) {
             return;
         }
 
-        for (Room room : plugin.getRoomManager().getRooms().values()) {
-            if (!isInsideArena(room, event.getTo())) {
-                continue;
-            }
-
-            if (room.getType() == RoomType.NORMAL && room.getState() == RoomState.WAITING
-                    && !room.isFull() && !isInsideArena(room, event.getFrom())
-                    && player.hasPermission("zmrooms.use")
-                    && player.getGameMode() != GameMode.SPECTATOR) {
-                if (!room.isEnabled() && !player.hasPermission("zmpvprooms.bypass.disabled")) {
-                    event.setCancelled(true);
-                    player.teleport(event.getFrom());
-                    player.sendMessage(plugin.getConfigManager().getMessage("room_disabled"));
-                    break;
-                }
-                plugin.getMatchManager().joinRoom(player, room);
-                break;
-            }
-
-            if (room.getState() == RoomState.PLAYING || room.getState() == RoomState.STARTING
-                    || room.getState() == RoomState.ENDING) {
-                event.setCancelled(true);
-                player.teleport(event.getFrom());
-                player.sendMessage(CC.translate(plugin.getConfigManager().getRawMessage("prefix")
-                        + plugin.getConfigManager().getRawMessage("arena_in_use")));
-            }
-            break;
+        if (handleRoomTransition(event.getPlayer(), from, to)) {
+            event.setCancelled(true);
         }
     }
 
     @EventHandler
     public void onPlayerTeleport(PlayerTeleportEvent event) {
-        Player player = event.getPlayer();
+        Location to = event.getTo();
+        if (to == null) {
+            return;
+        }
+        if (handleRoomTransition(event.getPlayer(), event.getFrom(), to)) {
+            event.setCancelled(true);
+        }
+    }
+
+    /**
+     * Single entry point for every way a player can cross an arena border:
+     * walking, knockback, teleports, ender pearls, third-party plugins...
+     * Routing all of them through the same validation is what prevents players
+     * from physically entering an arena without being registered as room
+     * members (the "colarse" exploit).
+     *
+     * @return {@code true} when the transition must be cancelled
+     */
+    private boolean handleRoomTransition(Player player, Location from, Location to) {
+        if (internalTeleports.contains(player.getUniqueId())) {
+            return false;
+        }
+
         Optional<Room> playerRoom = plugin.getRoomManager().getRoomByPlayer(player);
-        if (event.getTo() == null) {
-            return;
-        }
-
         if (playerRoom.isPresent()) {
-            Room room = playerRoom.get();
-            if (room.getSpectators().contains(player.getUniqueId())) {
-                if (!isInsideArena(room, event.getTo())) {
-                    event.setCancelled(true);
-                    player.sendMessage(plugin.getConfigManager().getMessage("spectate_cannot_leave"));
-                }
-                return;
-            }
+            return handleRegisteredTransition(player, playerRoom.get(), to);
+        }
+        return handleOutsiderTransition(player, from, to);
+    }
 
-            if (room.getType() == RoomType.NORMAL
-                    && (room.getState() == RoomState.WAITING || room.getState() == RoomState.STARTING)
-                    && !isInsideArena(room, event.getTo())) {
-                plugin.getMatchManager().handleQuit(player, room);
-                return;
+    /**
+     * Movement rules for a player that already belongs to a room.
+     */
+    private boolean handleRegisteredTransition(Player player, Room room, Location to) {
+        if (room.getSpectators().contains(player.getUniqueId())) {
+            if (!isInsideArena(room, to)) {
+                player.sendMessage(plugin.getConfigManager().getMessage("spectate_cannot_leave"));
+                return true;
             }
-
-            if (room.getState() == RoomState.PLAYING && !isInsideArena(room, event.getTo())) {
-                event.setCancelled(true);
-                player.sendMessage(plugin.getConfigManager().getMessage("cannot_leave_arena"));
-            }
-            return;
+            return false;
         }
 
+        if (room.getType() == RoomType.NORMAL
+                && (room.getState() == RoomState.WAITING || room.getState() == RoomState.STARTING)
+                && !isInsideArena(room, to)) {
+            plugin.getMatchManager().handleQuit(player, room);
+            return false;
+        }
+
+        if (room.getState() == RoomState.PLAYING && !isInsideArena(room, to)) {
+            player.sendMessage(plugin.getConfigManager().getMessage("cannot_leave_arena"));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Entry rules for a player that is not registered in any room.
+     */
+    private boolean handleOutsiderTransition(Player player, Location from, Location to) {
         for (Room room : plugin.getRoomManager().getRooms().values()) {
-            if (!isInsideArena(room, event.getTo())) {
+            if (!isInsideArena(room, to)) {
                 continue;
             }
-            if (room.getState() == RoomState.PLAYING || room.getState() == RoomState.STARTING
-                    || room.getState() == RoomState.ENDING) {
-                event.setCancelled(true);
-                player.sendMessage(CC.translate(plugin.getConfigManager().getRawMessage("prefix")
-                        + plugin.getConfigManager().getRawMessage("arena_in_use")));
+
+            boolean alreadyInside = isInsideArena(room, from);
+
+            // Clan rooms are invite-only: walking in must never register a player.
+            if (room.getType() != RoomType.NORMAL) {
+                rejectRoomEntry(player, room, from, inUseMessage(), alreadyInside);
+                return true;
             }
-            break;
+
+            if (!room.isEnabled() && !player.hasPermission("zmpvprooms.bypass.disabled")) {
+                rejectRoomEntry(player, room, from,
+                        plugin.getConfigManager().getMessage("room_disabled"), alreadyInside);
+                return true;
+            }
+
+            if (room.getState() != RoomState.WAITING) {
+                rejectRoomEntry(player, room, from, inUseMessage(), alreadyInside);
+                return true;
+            }
+
+            if (room.isFull()) {
+                rejectRoomEntry(player, room, from,
+                        plugin.getConfigManager().getMessage("room_full"), alreadyInside);
+                return true;
+            }
+
+            if (!player.hasPermission("zmrooms.use")) {
+                rejectRoomEntry(player, room, from,
+                        plugin.getConfigManager().getMessage("no_permission"), alreadyInside);
+                return true;
+            }
+
+            // Unregistered ghost players are not room members. Only staff may
+            // move around inside an arena in spectator mode.
+            if (player.getGameMode() == GameMode.SPECTATOR
+                    && !player.hasPermission("zmrooms.admin")) {
+                rejectRoomEntry(player, room, from, inUseMessage(), alreadyInside);
+                return true;
+            }
+
+            if (plugin.getMatchManager().joinRoom(player, room)) {
+                return false;
+            }
+
+            // joinRoom validates capacity/state again atomically. If it still
+            // failed, make sure a player standing inside is moved out.
+            if (alreadyInside) {
+                teleportOutsideArena(player, room, from);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private String inUseMessage() {
+        return CC.translate(plugin.getConfigManager().getRawMessage("prefix")
+                + plugin.getConfigManager().getRawMessage("arena_in_use"));
+    }
+
+    /**
+     * Ejects a player who logged in already standing inside an arena while not
+     * being a registered member (crash recovery, relog, region edits...).
+     */
+    private void ejectUnregisteredOccupant(Player player) {
+        if (!player.isOnline()) {
+            return;
+        }
+        if (plugin.getRoomManager().getRoomByPlayer(player).isPresent()) {
+            return;
+        }
+        for (Room room : plugin.getRoomManager().getRooms().values()) {
+            if (!isInsideArena(room, player.getLocation())) {
+                continue;
+            }
+            Location destination = plugin.getReturnSpawn();
+            if (destination == null || destination.getWorld() == null
+                    || isInsideArena(room, destination)) {
+                destination = player.getWorld().getSpawnLocation();
+            }
+            player.teleport(destination);
+            player.sendMessage(inUseMessage());
+            return;
         }
     }
 
@@ -285,6 +353,9 @@ public class RoomListener implements Listener {
         Player player = event.getPlayer();
         Optional<Room> playerRoom = plugin.getRoomManager().getRoomByPlayer(player);
         if (!playerRoom.isPresent()) {
+            // Portals / cross-world teleports can drop an unregistered player
+            // inside an arena without firing PlayerTeleportEvent.
+            Bukkit.getScheduler().runTask(plugin, () -> ejectUnregisteredOccupant(player));
             return;
         }
 
@@ -370,6 +441,15 @@ public class RoomListener implements Listener {
             return false;
         }
 
+        // Fast path: the bounds were resolved from the WorldGuard region when the
+        // room was loaded/saved. This runs on every block step, so avoid querying
+        // WorldGuard unless the cache is not available.
+        Location min = room.getArenaPos1();
+        Location max = room.getArenaPos2();
+        if (min != null && max != null && min.getWorld() != null && max.getWorld() != null) {
+            return room.isInArena(location);
+        }
+
         Optional<dev.zm.pvprooms.hooks.worldguard.WorldGuardHook.RegionBounds> bounds =
                 plugin.getRoomManager().getArenaBounds(room);
         if (bounds.isPresent()) {
@@ -393,5 +473,34 @@ public class RoomListener implements Listener {
         }
 
         return room.isInArena(location);
+    }
+
+    private void rejectRoomEntry(Player player, Room room, Location from, String message, boolean alreadyInside) {
+        player.sendMessage(message);
+        if (alreadyInside) {
+            teleportOutsideArena(player, room, from);
+        }
+    }
+
+    private void teleportOutsideArena(Player player, Room room, Location preferredLocation) {
+        Location destination = preferredLocation;
+        if (destination == null || isInsideArena(room, destination)) {
+            destination = plugin.getReturnSpawn();
+        }
+        if (destination == null || isInsideArena(room, destination)) {
+            if (preferredLocation == null || preferredLocation.getWorld() == null) {
+                return;
+            }
+            destination = preferredLocation.getWorld().getSpawnLocation();
+        }
+        if (destination != null && !isInsideArena(room, destination)) {
+            UUID playerId = player.getUniqueId();
+            internalTeleports.add(playerId);
+            try {
+                player.teleport(destination);
+            } finally {
+                internalTeleports.remove(playerId);
+            }
+        }
     }
 }
